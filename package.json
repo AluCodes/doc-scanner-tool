@@ -1,0 +1,9 @@
+{
+  "name": "doc-scanner",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "npx wrangler pages dev",
+    "deploy": "npx wrangler pages deploy"
+  }
+}

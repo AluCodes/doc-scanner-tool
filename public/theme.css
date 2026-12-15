@@ -1,0 +1,13 @@
+/* Scanner colours. Change a value here and redeploy; no other file needs editing.
+   On a host page, set the same variables in that page's own CSS instead. */
+doc-scanner {
+  --scan-accent: #ffd02e;        /* export button and page edges */
+
+  /* Optional. Remove the comment marks to use. */
+  /* --scan-edge: #ffd02e; */        /* page edges only, if different from the button */
+  /* --scan-accent-text: #12302d; */ /* button text; picked automatically if not set */
+
+  --scan-mat: #1c524b;           /* area behind the photo */
+  --scan-panel: #ffffff;         /* panel background */
+  --scan-ink: #12302d;           /* panel text */
+}
