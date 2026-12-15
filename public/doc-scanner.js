@@ -6,6 +6,7 @@
  *         Call event.preventDefault() to handle the file yourself (for example
  *         upload it) instead of downloading it.
  * Method: addFiles(files)
+ * Attribute: no-share hides the Share button that phones and tablets show.
  * Theme:  CSS variables, all optional. See theme.css.
  *         --scan-accent (button and edges), --scan-edge (edges only),
  *         --scan-accent-text, --scan-ink, --scan-panel, --scan-mat, --scan-font
@@ -28,6 +29,7 @@ const ICONS = {
   rotate: icon("M16 10a6 6 0 1 1-2-4.5M16 2.5V6h-3.5"),
   earlier: icon("M12 4l-6 6 6 6"),
   later: icon("M8 4l6 6-6 6"),
+  share: icon("M10 12.5V2.5M6.5 5.5 10 2.5l3.5 3M6 8.5H4.5v8.5h11V8.5H14"),
   remove: icon("M4 5.5h12M8 5.5V3.5h4v2M5.5 5.5l.8 11h7.4l.8-11"),
 };
 
@@ -115,8 +117,15 @@ button { cursor: pointer; touch-action: manipulation; }
 .field { display: grid; gap: 4px; }
 .field input, .field select { width: 100%; min-width: 0; height: 44px; padding: 0 10px; font-size: 16px; color: var(--ink); border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
 .field.name { grid-column: 1 / -1; }
-.action { background: var(--panel); }
-.action .primary { width: 100%; }
+.action { background: var(--panel); display: flex; gap: 10px; }
+.action .primary { flex: 1; min-width: 0; }
+.share { flex: none; display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 48px; padding: 0 18px;
+  border: 2px solid var(--ink); border-radius: 8px; background: var(--panel); color: var(--ink); font-weight: 650; }
+.share:disabled { opacity: .6; cursor: progress; }
+.share.ready { flex: 1; background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.share.ready svg { flex: none; }
+.action:has(.ready) .export { display: none; }
+:host([no-share]) .share { display: none; }
 .error { margin: 0; color: color-mix(in srgb, #e0301a 70%, var(--ink)); }
 
 @container (max-width: 819px) {
@@ -183,7 +192,10 @@ const HTML = `
       <label class="field">Quality<select class="quality"><option value="high">High</option><option value="small">Small file</option></select></label>
     </div>
     <p class="error" role="alert" hidden></p>
-    <div class="action"><button class="primary export"></button></div>
+    <div class="action">
+      <button class="primary export"></button>
+      <button class="share" hidden>${ICONS.share}<span></span></button>
+    </div>
   </section>
 </div>`;
 
@@ -194,6 +206,7 @@ export class DocScanner extends Base {
   #current = 0;
   #look = "clean";
   #busy = false;
+  #ready = null; // files waiting for a second tap on Share
   #frame = 0;
   #view = { scale: 1 };
 
@@ -201,6 +214,7 @@ export class DocScanner extends Base {
     if (this.shadowRoot) { this.#resize.observe(this.$(".photo")); return; }
     this.attachShadow({ mode: "open" }).innerHTML = HTML;
     this.$(".filename").value = `Scan ${new Date().toLocaleDateString("sv")}`;
+    this.$(".share").hidden = !canShareFiles();
     this.#buildHandles();
     this.#bind();
     this.#resize.observe(this.$(".photo"));
@@ -360,6 +374,9 @@ export class DocScanner extends Base {
 
   #label() {
     const n = this.#pages.length;
+    this.#ready = null;
+    this.$(".share").classList.remove("ready");
+    this.$(".share span").textContent = "Share";
     if (!this.#busy) this.$(".export").textContent = `Export ${this.$(".format").value.toUpperCase()}${n > 1 ? ` (${n} pages)` : ""}`;
   }
 
@@ -522,58 +539,111 @@ export class DocScanner extends Base {
       if (look) { this.#look = look; this.#preview(); }
     });
     on(".paper", "change", () => this.#preview());
+    on(".quality", "change", () => this.#label());
+    on(".filename", "input", () => this.#label());
     on(".format", "change", () => this.#label());
     on(".export", "click", () => this.#export());
+    on(".share", "click", () => this.#share());
   }
 
   /* ---------- export ---------- */
 
-  async #export() {
+  /** Run a job with both buttons locked and progress shown on one of them. */
+  async #work(label, verb, job) {
     if (this.#busy) return;
     this.#busy = true;
     this.#fail("");
-    const button = this.$(".export");
-    button.disabled = true;
+    const buttons = [this.$(".export"), this.$(".share")];
+    for (const b of buttons) b.disabled = true;
+    try {
+      await job((i, n) => { label.textContent = n > 1 ? `${verb} ${i} of ${n}…` : `${verb}…`; });
+    } catch (e) {
+      console.error("doc-scanner:", e);
+      this.#fail(`${verb} stopped, probably because memory ran out. Choose Small file or use fewer pages.`);
+    } finally {
+      this.#busy = false;
+      for (const b of buttons) b.disabled = false;
+      if (!this.#ready) this.#label();
+    }
+  }
+
+  /** Render every page at full size. */
+  async #make(progress) {
     const format = this.$(".format").value;
     const { maxSide, jpeg } = QUALITY[this.$(".quality").value];
     const name = this.$(".filename").value.replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ").trim() || "Scan";
-    try {
-      const done = [];
-      for (const [i, page] of this.#pages.entries()) {
-        button.textContent = this.#pages.length > 1 ? `Exporting ${i + 1} of ${this.#pages.length}…` : "Exporting…";
-        await pause();
-        const canvas = await decode(page.file, FULL_SIZE);
-        const { out, points } = this.#flatten(page, pixels(canvas), maxSide);
-        release(canvas);
-        applyLook(out, this.#look);
-        const sheet = paint(document.createElement("canvas"), out);
-        const blob = await new Promise((ok, no) => sheet.toBlob((b) => (b ? ok(b) : no(new Error("encode failed"))), format === "png" ? "image/png" : "image/jpeg", jpeg));
-        release(sheet);
-        done.push({ bytes: new Uint8Array(await blob.arrayBuffer()), type: blob.type, width: out.width, height: out.height, points });
-      }
-      let blob, filename;
-      if (format === "pdf") {
-        blob = buildPdf(done.map((p) => ({ ...p, jpeg: p.bytes })), name);
-        filename = `${name}.pdf`;
-      } else if (done.length === 1) {
-        blob = new Blob([done[0].bytes], { type: done[0].type });
-        filename = `${name}.${format}`;
-      } else {
-        const digits = String(done.length).length;
-        blob = buildZip(done.map((p, i) => ({ name: `${name} ${String(i + 1).padStart(digits, "0")}.${format}`, bytes: p.bytes })));
+    const pages = [];
+    for (const [i, page] of this.#pages.entries()) {
+      progress(i + 1, this.#pages.length);
+      await pause();
+      const canvas = await decode(page.file, FULL_SIZE);
+      const { out, points } = this.#flatten(page, pixels(canvas), maxSide);
+      release(canvas);
+      applyLook(out, this.#look);
+      const sheet = paint(document.createElement("canvas"), out);
+      const blob = await new Promise((ok, no) => sheet.toBlob((b) => (b ? ok(b) : no(new Error("encode failed"))), format === "png" ? "image/png" : "image/jpeg", jpeg));
+      release(sheet);
+      pages.push({ bytes: new Uint8Array(await blob.arrayBuffer()), type: blob.type, width: out.width, height: out.height, points });
+    }
+    if (format === "pdf") {
+      const blob = buildPdf(pages.map((p) => ({ ...p, jpeg: p.bytes })), name);
+      return { format, name, pages, files: [{ name: `${name}.pdf`, blob }] };
+    }
+    const digits = String(pages.length).length;
+    const files = pages.map((p, i) => ({
+      name: pages.length > 1 ? `${name} ${String(i + 1).padStart(digits, "0")}.${format}` : `${name}.${format}`,
+      blob: new Blob([p.bytes], { type: p.type }),
+    }));
+    return { format, name, pages, files };
+  }
+
+  #export() {
+    const button = this.$(".export");
+    return this.#work(button, "Exporting", async (progress) => {
+      const { format, name, pages, files } = await this.#make(progress);
+      let { blob, name: filename } = files[0];
+      if (files.length > 1) {
+        blob = buildZip(files.map((f, i) => ({ name: f.name, bytes: pages[i].bytes })));
         filename = `${name}.zip`;
       }
       const event = new CustomEvent("scan-export", {
-        bubbles: true, composed: true, cancelable: true, detail: { blob, filename, format, pages: done.length },
+        bubbles: true, composed: true, cancelable: true, detail: { blob, filename, format, pages: pages.length },
       });
       if (this.dispatchEvent(event)) download(blob, filename);
-    } catch (e) {
-      console.error("doc-scanner:", e);
-      this.#fail("Export stopped, probably because memory ran out. Choose Small file or export fewer pages.");
-    } finally {
-      this.#busy = false;
-      button.disabled = false;
+    });
+  }
+
+  /** Open the phone's share sheet. Images go as separate photos, not a ZIP. */
+  async #share() {
+    if (this.#ready) { await this.#openSheet(this.#ready); return; }
+    await this.#work(this.$(".share span"), "Preparing", async (progress) => {
+      const { files } = await this.#make(progress);
+      await this.#openSheet(files.map((f) => new File([f.blob], f.name, { type: f.blob.type })));
+    });
+  }
+
+  async #openSheet(files) {
+    if (!navigator.canShare({ files })) {
       this.#label();
+      this.#fail("This phone can't share these files. Use Export instead.");
+      return;
+    }
+    try {
+      await navigator.share({ files });
+      this.#label();
+    } catch (e) {
+      if (e.name === "NotAllowedError" && !this.#ready) {
+        // Big scans outlast the browser's time limit after a tap, so ask for one more.
+        this.#ready = files;
+        this.$(".share").classList.add("ready");
+        this.$(".share span").textContent = "Ready. Tap to share";
+        return;
+      }
+      this.#label();
+      if (e.name !== "AbortError") { // AbortError = the person closed the share sheet
+        console.warn("doc-scanner:", e);
+        this.#fail("Couldn't open sharing. Use Export instead.");
+      }
     }
   }
 
@@ -584,6 +654,14 @@ export class DocScanner extends Base {
     el.hidden = !text;
     if (text && !this.#pages.length) this.#status(text);
   }
+}
+
+/** Phones and tablets only: a touch screen whose browser can share files. */
+function canShareFiles() {
+  try {
+    return matchMedia("(pointer: coarse)").matches &&
+      !!navigator.canShare?.({ files: [new File(["x"], "scan.pdf", { type: "application/pdf" })] });
+  } catch { return false; }
 }
 
 /* ---------- canvas helpers ---------- */

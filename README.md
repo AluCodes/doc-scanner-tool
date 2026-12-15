@@ -13,7 +13,7 @@ Turns photos of documents into clean PDF, JPG or PNG scans. It runs fully in the
 | `public/doc-scanner.js` | The `<doc-scanner>` element (the whole interface). |
 | `public/theme.css` | Colours for the hosted page. |
 | `public/index.html` | The hosted page. |
-| `public/_headers` | Security headers. `connect-src 'none'` stops the page sending data anywhere. |
+| `public/_headers` | Security headers. Only Cloudflare visitor stats may load from outside. |
 | `doc-scanner-try-it.html` | The whole tool in one file, for use without hosting. |
 | `scripts/build-try-it.mjs` | Rebuilds that file from `public`. |
 
@@ -81,6 +81,19 @@ The first run opens a browser to log in to Cloudflare, then asks you to create t
 - **Check it on a phone:** take a photo, move a corner and export a PDF.
 - **Use your own domain:** open the project's **Custom domains** tab and add it.
 - **Make it private:** anyone with the link can use the tool. To limit it, add a Cloudflare Access rule that covers both the `pages.dev` address and your own domain.
+
+## Share from a phone
+
+Phones and tablets show a **Share** button next to Export. It opens the phone's own share sheet, so you can send a scan to WhatsApp, Telegram, Google Drive and other apps. JPG and PNG pages are shared as separate images, not a ZIP.
+
+- If a big scan takes too long to prepare, the button changes to **Ready. Tap to share**. Phones only open the share sheet soon after a tap.
+- It needs HTTPS, so it doesn't show in `doc-scanner-try-it.html` opened as a file.
+- To hide it, use `<doc-scanner no-share>`.
+- In an iframe, add `allow="web-share"` to the iframe tag.
+
+## Visitor stats and privacy
+
+Photos are processed in the browser and never uploaded. The hosted page allows Cloudflare Web Analytics, which counts visits and page speed. To block it and all other connections, set `script-src 'self'` and `connect-src 'none'` in `public/_headers`.
 
 ## Change the colours
 
