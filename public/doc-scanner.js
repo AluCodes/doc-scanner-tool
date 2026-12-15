@@ -55,8 +55,8 @@ button { cursor: pointer; touch-action: manipulation; }
   linear-gradient(rgb(255 255 255 / .05) 1px, transparent 1px), linear-gradient(90deg, rgb(255 255 255 / .05) 1px, transparent 1px);
   background-size: 100px 100px, 100px 100px, 20px 20px, 20px 20px; }
 
-.empty { height: 100%; display: grid; place-items: center; padding: 24px; }
-.sheet { width: min(100%, 420px); aspect-ratio: 1 / 1.1; max-height: 100%; display: flex; flex-direction: column; justify-content: center; gap: 12px;
+.empty { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px; overflow: auto; }
+.sheet { width: 100%; max-width: 420px; min-height: 420px; flex: none; display: flex; flex-direction: column; justify-content: center; gap: 12px;
   padding: 32px; position: relative; color: #fff; }
 .sheet::before { content: ""; position: absolute; inset: 0; pointer-events: none; --c: var(--edge);
   background: linear-gradient(var(--c) 0 0) 0 0/44px 3px, linear-gradient(var(--c) 0 0) 0 0/3px 44px,
@@ -97,7 +97,7 @@ button { cursor: pointer; touch-action: manipulation; }
 .result { grid-area: stage; min-height: 0; padding: 20px; display: grid; place-items: center; background: var(--soft); position: relative; }
 .result canvas { position: absolute; inset: 20px; margin: auto; max-width: calc(100% - 40px); max-height: calc(100% - 40px); box-shadow: 0 1px 2px rgb(0 0 0 / .25), 0 10px 28px rgb(0 0 0 / .14); background: #fff; }
 
-.strip { grid-area: strip; display: flex; gap: 8px; padding: 10px 14px; overflow-x: auto; border-top: 1px solid var(--line); }
+.strip { grid-area: strip; min-height: 85px; display: flex; gap: 8px; padding: 10px 14px; overflow-x: auto; border-top: 1px solid var(--line); }
 .strip button { flex: none; width: 52px; height: 64px; padding: 3px; border: 2px solid var(--line); border-radius: 5px; background: var(--soft); position: relative; display: grid; place-items: center; }
 .strip button[aria-current=true] { border-color: var(--ink); }
 .strip canvas { max-width: 42px; max-height: 54px; display: block; }
@@ -115,13 +115,19 @@ button { cursor: pointer; touch-action: manipulation; }
 .field { display: grid; gap: 4px; }
 .field input, .field select { width: 100%; min-width: 0; height: 44px; padding: 0 10px; font-size: 16px; color: var(--ink); border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
 .field.name { grid-column: 1 / -1; }
+.action { background: var(--panel); }
+.action .primary { width: 100%; }
 .error { margin: 0; color: color-mix(in srgb, #e0301a 70%, var(--ink)); }
 
 @container (max-width: 819px) {
   .app[data-tab=edges] .result, .app[data-tab=result] .stage { visibility: hidden; }
   .app[data-tab=edges] .looks, .app[data-tab=edges] .fields { display: none; }
+  /* Give the preview real height, scroll the options, keep Export in view. */
+  .app[data-tab=result] { grid-template-rows: auto minmax(300px, 1fr) auto auto; overflow: hidden auto; }
+  .app[data-tab=result] .action { position: sticky; bottom: 0; margin: 0 -14px -14px; padding: 10px 14px 14px; }
+  .app[data-tab=result] .tabs { position: sticky; top: 0; z-index: 1; background: var(--panel); }
   .tools { flex-wrap: nowrap; gap: 0; padding: 4px; }
-  .tools button { flex: 1 1 0; min-width: 0; flex-direction: column; justify-content: center; gap: 3px; min-height: 52px; padding: 0; font-size: 11px; white-space: nowrap; }
+  .tools button { flex: 1 1 auto; min-width: 0; flex-direction: column; justify-content: center; gap: 3px; min-height: 52px; padding: 0 3px; font-size: 11px; white-space: nowrap; }
 }
 @container (min-width: 820px) {
   .app { grid-template: "stage result" minmax(0, 1fr) "stage panel" auto "strip panel" auto / minmax(0, 1fr) minmax(340px, 420px); }
@@ -177,7 +183,7 @@ const HTML = `
       <label class="field">Quality<select class="quality"><option value="high">High</option><option value="small">Small file</option></select></label>
     </div>
     <p class="error" role="alert" hidden></p>
-    <button class="primary export"></button>
+    <div class="action"><button class="primary export"></button></div>
   </section>
 </div>`;
 
