@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "npx wrangler pages dev",
-    "deploy": "npx wrangler pages deploy"
+    "deploy": "npx wrangler pages deploy",
+    "build:try-it": "node scripts/build-try-it.mjs"
   }
 }

@@ -1,6 +1,11 @@
 # Doc scanner
 
-Turns photos of documents into clean PDF, JPG or PNG scans. It runs fully in the browser: no server, no dependencies, no build step.
+Turns photos of documents into clean PDF, JPG or PNG scans. It runs fully in the browser: no server and no dependencies.
+
+- **Just want to use it?** See [Use it on your computer](#use-it-on-your-computer).
+- **Want it online?** See [Deploy to Cloudflare Pages](#deploy-to-cloudflare-pages).
+
+## Files
 
 | File | What it does |
 | --- | --- |
@@ -9,6 +14,29 @@ Turns photos of documents into clean PDF, JPG or PNG scans. It runs fully in the
 | `public/theme.css` | Colours for the hosted page. |
 | `public/index.html` | The hosted page. |
 | `public/_headers` | Security headers. `connect-src 'none'` stops the page sending data anywhere. |
+| `doc-scanner-try-it.html` | The whole tool in one file, for use without hosting. |
+| `scripts/build-try-it.mjs` | Rebuilds that file from `public`. |
+
+## Use it on your computer
+
+No install needed.
+
+1. On GitHub, open `doc-scanner-try-it.html` and click **Download raw file**. Or click **Code > Download ZIP** and unzip it.
+2. Double-click `doc-scanner-try-it.html`. It opens in your browser.
+3. Click **Choose photos** and pick one or more photos of your pages.
+4. Check the yellow outline. Drag a corner or side if it doesn't match the page.
+5. Choose a look, format, paper and quality, then click **Export**. The file goes to your downloads folder.
+
+It works offline, and your photos stay on your computer. Don't double-click `public/index.html` instead: browsers block its scripts when it's opened as a file.
+
+### For developers
+
+```sh
+npm run dev            # run the hosted version locally
+npm run build:try-it   # rebuild doc-scanner-try-it.html after changing anything in public/
+```
+
+Cloudflare only serves `public`, so `doc-scanner-try-it.html` is not part of the live site.
 
 ## Deploy to Cloudflare Pages
 
@@ -54,17 +82,9 @@ The first run opens a browser to log in to Cloudflare, then asks you to create t
 - **Use your own domain:** open the project's **Custom domains** tab and add it.
 - **Make it private:** anyone with the link can use the tool. To limit it, add a Cloudflare Access rule that covers both the `pages.dev` address and your own domain.
 
-## Run it on your computer
-
-```sh
-npm run dev
-```
-
-Open the address it prints. Double-clicking `public/index.html` won't work, because browsers block its scripts when opened as a file.
-
 ## Change the colours
 
-Edit `public/theme.css`. Yellow is the default, also when nothing is set.
+Edit `public/theme.css`. Yellow is the default, also when nothing is set. Then run `npm run build:try-it` if you also use the single-file version.
 
 | Variable | Used for | Default |
 | --- | --- | --- |

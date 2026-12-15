@@ -1,0 +1,1338 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1c524b">
+<title>Document scanner</title>
+<meta name="description" content="Turn photos of documents into clean PDF, JPG or PNG scans. Photos stay on your device.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231c524b'/%3E%3Cpath d='M8 13V8h5M19 8h5v5M24 19v5h-5M13 24H8v-5' fill='none' stroke='%23ffd02e' stroke-width='3'/%3E%3C/svg%3E">
+<style>
+  html, body { margin: 0; height: 100%; background: #fff; }
+  body { display: grid; grid-template-rows: minmax(0, 1fr) auto; height: 100dvh; }
+  footer { padding: 7px 14px calc(7px + env(safe-area-inset-bottom)); font: 13px/1.3 system-ui, sans-serif; color: #4b625f; text-align: center; border-top: 1px solid #d3dbda; }
+  footer a { color: inherit; font-weight: 600; }
+  footer a:focus-visible { outline: 2px solid #12302d; outline-offset: 2px; }
+</style>
+<style>
+/* Scanner colours. Change a value here and redeploy; no other file needs editing.
+   On a host page, set the same variables in that page's own CSS instead. */
+doc-scanner {
+  --scan-accent: #ffd02e;        /* export button and page edges */
+
+  /* Optional. Remove the comment marks to use. */
+  /* --scan-edge: #ffd02e; */        /* page edges only, if different from the button */
+  /* --scan-accent-text: #12302d; */ /* button text; picked automatically if not set */
+
+  --scan-mat: #1c524b;           /* area behind the photo */
+  --scan-panel: #ffffff;         /* panel background */
+  --scan-ink: #12302d;           /* panel text */
+}
+</style>
+<script type="module">
+/**
+ * scanner-core.js: document scanning maths. No dependencies, no DOM.
+ *
+ * Images are plain { data, width, height } objects with RGBA bytes, so a canvas
+ * ImageData works directly and the same code runs in a browser, Worker or Node.
+ * Corners are always [topLeft, topRight, bottomRight, bottomLeft] as {x, y}.
+ */
+
+const DETECT_SIZE = 400; // long side used to find the page
+const PAPER_RATIO = { a4: Math.SQRT2, letter: 11 / 8.5 };
+const PAPER_POINTS = { a4: [595.28, 841.89], letter: [612, 792] };
+
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+/* ------------------------------------------------------------------ */
+/* Edge detection                                                      */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Find the page in a photo.
+ * @returns {{ corners, found: boolean, score: number }}
+ *   When found is false, corners is the whole photo (right for flat scans).
+ */
+function detectDocument(img) {
+  const scale = Math.min(1, DETECT_SIZE / Math.max(img.width, img.height));
+  const w = Math.max(16, Math.round(img.width * scale));
+  const h = Math.max(16, Math.round(img.height * scale));
+  const planes = toPlanes(img, w, h);
+
+  // Pass 1 keeps thin shadows (white page on a white desk).
+  // Pass 2 wipes out text first (busy page on a plain desk).
+  const raw = planes.map((p) => blur(blur(p, w, h), w, h));
+  const radius = Math.round(Math.max(w, h) / 70);
+  const closed = [blur(close(raw[0], w, h, radius), w, h), raw[1], raw[2]];
+
+  let best = null;
+  for (const variant of [raw, closed]) {
+    const quad = findQuad(gradients(variant, w, h), w, h);
+    if (quad && (!best || quad.score > best.score)) best = quad;
+  }
+
+  if (!best || best.score < 0.78) {
+    return { corners: frameCorners(img.width, img.height), found: false, score: best ? best.score : 0 };
+  }
+  const sx = img.width / w;
+  const sy = img.height / h;
+  const rough = best.corners.map((p) => ({ x: (p.x + 0.5) * sx - 0.5, y: (p.y + 0.5) * sy - 0.5 }));
+  const refined = refineCorners(img, rough, best.onBorder, Math.max(sx, sy));
+  return {
+    corners: orderCorners(refined).map((p) => ({
+      x: clamp(p.x, 0, img.width - 1),
+      y: clamp(p.y, 0, img.height - 1),
+    })),
+    found: true,
+    score: best.score,
+  };
+}
+
+const frameCorners = (width, height) => [
+  { x: 0, y: 0 }, { x: width - 1, y: 0 }, { x: width - 1, y: height - 1 }, { x: 0, y: height - 1 },
+];
+
+/** Area-averaged downscale into brightness + two colour-difference planes. */
+function toPlanes(img, w, h) {
+  const { data, width, height } = img;
+  const n = w * h;
+  const lum = new Float32Array(n);
+  const c1 = new Float32Array(n);
+  const c2 = new Float32Array(n);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.floor((y * height) / h);
+    const y1 = Math.max(y0 + 1, Math.floor(((y + 1) * height) / h));
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.floor((x * width) / w);
+      const x1 = Math.max(x0 + 1, Math.floor(((x + 1) * width) / w));
+      let r = 0, g = 0, b = 0;
+      for (let j = y0; j < y1; j++) {
+        for (let i = x0, k = (j * width + x0) * 4; i < x1; i++, k += 4) {
+          r += data[k]; g += data[k + 1]; b += data[k + 2];
+        }
+      }
+      const area = (y1 - y0) * (x1 - x0);
+      r /= area; g /= area; b /= area;
+      const i = y * w + x;
+      lum[i] = 0.3 * r + 0.59 * g + 0.11 * b;
+      c1[i] = r - g;
+      c2[i] = (r + g) / 2 - b;
+    }
+  }
+  return [lum, c1, c2];
+}
+
+function blur(src, w, h) {
+  const tmp = new Float32Array(w * h);
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      tmp[i] = (src[x ? i - 1 : i] + 2 * src[i] + src[x < w - 1 ? i + 1 : i]) / 4;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      out[i] = (tmp[y ? i - w : i] + 2 * tmp[i] + tmp[y < h - 1 ? i + w : i]) / 4;
+    }
+  }
+  return out;
+}
+
+/** Sliding max (sign = 1) or min (sign = -1) over a square window. */
+function slide(src, w, h, r, sign) {
+  const tmp = new Float32Array(w * h);
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let m = -Infinity;
+      for (let i = Math.max(0, x - r), e = Math.min(w - 1, x + r); i <= e; i++) m = Math.max(m, sign * src[y * w + i]);
+      tmp[y * w + x] = m;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let m = -Infinity;
+      for (let j = Math.max(0, y - r), e = Math.min(h - 1, y + r); j <= e; j++) m = Math.max(m, tmp[j * w + x]);
+      out[y * w + x] = sign * m;
+    }
+  }
+  return out;
+}
+
+/** Morphological closing: removes dark marks (text) smaller than the window. */
+const close = (src, w, h, r) => slide(slide(src, w, h, r, 1), w, h, r, -1);
+
+/** Per-pixel gradient, taken from whichever plane changes fastest there. */
+function gradients(planes, w, h) {
+  const gx = new Float32Array(w * h);
+  const gy = new Float32Array(w * h);
+  const mag = new Float32Array(w * h);
+  for (const p of planes) {
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const i = y * w + x;
+        const dx = (p[i - w + 1] + 2 * p[i + 1] + p[i + w + 1] - p[i - w - 1] - 2 * p[i - 1] - p[i + w - 1]) / 8;
+        const dy = (p[i + w - 1] + 2 * p[i + w] + p[i + w + 1] - p[i - w - 1] - 2 * p[i - w] - p[i - w + 1]) / 8;
+        const m = Math.hypot(dx, dy);
+        if (m > mag[i]) { mag[i] = m; gx[i] = dx; gy[i] = dy; }
+      }
+    }
+  }
+  return { gx, gy, mag };
+}
+
+function findQuad(grad, w, h) {
+  const lines = houghLines(grad, w, h, 22);
+  // The photo frame can stand in for a side when the page runs off the edge.
+  const borders = [
+    { a: 1, b: 0, c: 1 }, { a: 1, b: 0, c: w - 2 },
+    { a: 0, b: 1, c: 1 }, { a: 0, b: 1, c: h - 2 },
+  ].map((l) => ({ ...l, border: true }));
+  const all = [...lines.map((l) => profileLine(l, grad, w, h)), ...borders];
+
+  // Opposite sides: roughly parallel lines that are a useful distance apart.
+  const pairs = [];
+  for (let i = 0; i < all.length; i++) {
+    for (let j = i + 1; j < all.length; j++) {
+      const dot = all[i].a * all[j].a + all[i].b * all[j].b;
+      if (Math.abs(dot) > 0.8) pairs.push([all[i], all[j]]);
+    }
+  }
+
+  const cx = w / 2, cy = h / 2;
+  const mx = w * 0.06, my = h * 0.06;
+  let best = null;
+  for (let i = 0; i < pairs.length; i++) {
+    const [p, q] = pairs[i];
+    for (let j = i + 1; j < pairs.length; j++) {
+      const [r, s] = pairs[j];
+      if (Math.abs(p.a * r.a + p.b * r.b) > 0.65) continue;
+      const borderCount = !!p.border + !!q.border + !!r.border + !!s.border;
+      if (borderCount > 2) continue;
+      const c = [cross(p, r), cross(p, s), cross(q, s), cross(q, r)];
+      if (c.some((v) => !v || v.x < -mx || v.y < -my || v.x > w + mx || v.y > h + my)) continue;
+      if (!isConvex(c)) continue;
+      const area = Math.abs(polygonArea(c)) / (w * h);
+      if (area < 0.08) continue;
+
+      const mid = { x: (c[0].x + c[1].x + c[2].x + c[3].x) / 4, y: (c[0].y + c[1].y + c[2].y + c[3].y) / 4 };
+      const sides = [[p, c[0], c[1]], [s, c[1], c[2]], [q, c[2], c[3]], [r, c[3], c[0]]];
+      let sum = 0, min = 1, sign = 0, over = 0;
+      for (const [line, a, b] of sides) {
+        const m = measureSide(line, a, b, mid);
+        sum += m.support; min = Math.min(min, m.support); sign += m.sign; over += m.overrun;
+      }
+      const off = Math.hypot(mid.x - cx, mid.y - cy) / Math.hypot(w, h);
+      const score =
+        0.5 * (sum / 4) + 0.25 * min + 0.12 * Math.abs(sign / 4) + 0.28 * Math.sqrt(area) -
+        0.16 * (over / 4) - 0.1 * off;
+      if (!best || score > best.score) {
+        best = { score, corners: c, onBorder: [p, s, q, r].map((l) => !!l.border) };
+      }
+    }
+  }
+  return best;
+}
+
+/** Gradient-guided Hough transform. Lines are a*x + b*y = c with unit normal. */
+function houghLines({ gx, gy, mag }, w, h, count) {
+  const T = 180;
+  const diag = Math.ceil(Math.hypot(w, h));
+  const R = 2 * diag + 1;
+  const acc = new Float32Array(T * R);
+  const cos = new Float32Array(T), sin = new Float32Array(T);
+  for (let t = 0; t < T; t++) { cos[t] = Math.cos((t * Math.PI) / T); sin[t] = Math.sin((t * Math.PI) / T); }
+
+  for (let y = 2; y < h - 2; y++) {
+    for (let x = 2; x < w - 2; x++) {
+      const i = y * w + x;
+      const m = mag[i];
+      if (m < 1.6) continue;
+      // Keep only ridge pixels along the gradient direction.
+      const step = Math.abs(gx[i]) > Math.abs(gy[i]) * 2.4 ? 1
+        : Math.abs(gy[i]) > Math.abs(gx[i]) * 2.4 ? w
+        : gx[i] * gy[i] > 0 ? w + 1 : w - 1;
+      if (m < mag[i - step] || m < mag[i + step]) continue;
+      const t0 = Math.round((Math.atan2(gy[i], gx[i]) * T) / Math.PI);
+      const vote = Math.min(1, m / 8) + 0.15;
+      for (let d = -4; d <= 4; d++) {
+        const t = (((t0 + d) % T) + T) % T;
+        acc[t * R + Math.round(x * cos[t] + y * sin[t]) + diag] += vote * (1 - Math.abs(d) / 8);
+      }
+    }
+  }
+
+  const lines = [];
+  while (lines.length < count) {
+    let top = 0, at = -1;
+    for (let i = 1; i < acc.length - 1; i++) {
+      const v = acc[i] + 0.5 * (acc[i - 1] + acc[i + 1]);
+      if (v > top) { top = v; at = i; }
+    }
+    if (at < 0 || top < Math.min(w, h) * 0.1) break;
+    const t = Math.floor(at / R);
+    const rho = at % R - diag;
+    lines.push({ a: cos[t], b: sin[t], c: rho });
+    // Clear the neighbourhood, measured mid-frame so near-duplicates go too.
+    const px = w / 2, py = h / 2;
+    const along = -sin[t] * px + cos[t] * py;
+    for (let d = -7; d <= 7; d++) {
+      let tt = t + d, flip = 1;
+      if (tt < 0) { tt += T; flip = -1; } else if (tt >= T) { tt -= T; flip = -1; }
+      const centre = flip * (rho * Math.cos((d * Math.PI) / T) + along * Math.sin((d * Math.PI) / T));
+      const reach = 5 + Math.abs(d);
+      for (let r = Math.round(centre) - reach; r <= centre + reach; r++) {
+        if (r >= -diag && r <= diag) acc[tt * R + r + diag] = 0;
+      }
+    }
+  }
+  return lines;
+}
+
+/** Running totals of edge strength along a line, so any segment is O(1). */
+function profileLine(line, { gx, gy, mag }, w, h) {
+  const { a, b, c } = line;
+  const L = Math.ceil(Math.hypot(w, h)) + 2;
+  const support = new Float32Array(2 * L + 2);
+  const signed = new Float32Array(2 * L + 2);
+  const inside = new Float32Array(2 * L + 2);
+  for (let t = -L; t <= L; t++) {
+    const bx = a * c - b * t, by = b * c + a * t;
+    let bestS = 0, bestSigned = 0, valid = 0;
+    if (bx >= 1 && by >= 1 && bx < w - 1 && by < h - 1) {
+      valid = 1;
+      for (let d = -2.5; d <= 2.5; d++) {
+        const x = Math.round(bx + a * d), y = Math.round(by + b * d);
+        if (x < 1 || y < 1 || x >= w - 1 || y >= h - 1) continue;
+        const i = y * w + x;
+        const along = gx[i] * a + gy[i] * b;
+        if (Math.abs(along) < 0.88 * mag[i]) continue;
+        const s = clamp((Math.abs(along) - 1.2) / 5, 0, 1);
+        if (s > bestS) { bestS = s; bestSigned = Math.sign(along) * s; }
+      }
+    }
+    const k = t + L;
+    support[k + 1] = support[k] + bestS;
+    signed[k + 1] = signed[k] + bestSigned;
+    inside[k + 1] = inside[k] + valid;
+  }
+  return { ...line, L, support, signed, inside };
+}
+
+function measureSide(line, p, q, mid) {
+  if (line.border) return { support: 0.5, sign: 0, overrun: 0.2 };
+  const pos = (v) => clamp(Math.round(-line.b * v.x + line.a * v.y) + line.L, 0, 2 * line.L);
+  let t0 = pos(p), t1 = pos(q);
+  if (t0 > t1) [t0, t1] = [t1, t0];
+  const len = Math.max(1, t1 - t0);
+  const total = (arr, i, j) => arr[clamp(j, 0, arr.length - 1)] - arr[clamp(i, 0, arr.length - 1)];
+  const support = total(line.support, t0, t1) / len;
+  const outward = line.a * mid.x + line.b * mid.y > line.c ? -1 : 1;
+  const sign = (outward * total(line.signed, t0, t1)) / len;
+  // A real page side stops at its corners; a desk edge or table rule carries on.
+  const reach = Math.round(len * 0.15) + 4, gap = 4;
+  const beyond = total(line.inside, t0 - gap - reach, t0 - gap) + total(line.inside, t1 + gap, t1 + gap + reach);
+  const overrun = beyond > 4
+    ? (total(line.support, t0 - gap - reach, t0 - gap) + total(line.support, t1 + gap, t1 + gap + reach)) / beyond
+    : 0;
+  return { support, sign, overrun };
+}
+
+function cross(l, m) {
+  const det = l.a * m.b - m.a * l.b;
+  if (Math.abs(det) < 1e-6) return null;
+  return { x: (l.c * m.b - m.c * l.b) / det, y: (l.a * m.c - m.a * l.c) / det };
+}
+
+function polygonArea(p) {
+  let s = 0;
+  for (let i = 0; i < p.length; i++) {
+    const q = p[(i + 1) % p.length];
+    s += p[i].x * q.y - q.x * p[i].y;
+  }
+  return s / 2;
+}
+
+/** True when the four corners make a usable page shape (no folds or slivers). */
+function isConvex(p) {
+  let sign = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = p[i], b = p[(i + 1) % 4], c = p[(i + 2) % 4];
+    const ux = b.x - a.x, uy = b.y - a.y, vx = c.x - b.x, vy = c.y - b.y;
+    const sin = (ux * vy - uy * vx) / (Math.hypot(ux, uy) * Math.hypot(vx, vy) || 1);
+    if (Math.abs(sin) < 0.17) return false;
+    if (sign && Math.sign(sin) !== sign) return false;
+    sign = Math.sign(sin);
+  }
+  return true;
+}
+
+/** Clockwise from the corner nearest the top left. */
+function orderCorners(points) {
+  const cx = points.reduce((s, p) => s + p.x, 0) / 4;
+  const cy = points.reduce((s, p) => s + p.y, 0) / 4;
+  const p = [...points].sort((a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx));
+  let start = 0;
+  for (let i = 1; i < 4; i++) if (p[i].x + p[i].y < p[start].x + p[start].y) start = i;
+  return [0, 1, 2, 3].map((i) => p[(start + i) % 4]);
+}
+
+/** Re-fit each side against the larger image for sub-pixel corners. */
+function refineCorners(img, corners, onBorder, reachPx) {
+  const { data, width, height } = img;
+  const reach = Math.max(3, reachPx * 3.5);
+  const step = Math.max(1, reach / 14);
+  const at = (x, y, out) => {
+    const i = (clamp(Math.round(y), 0, height - 1) * width + clamp(Math.round(x), 0, width - 1)) * 4;
+    out[0] = data[i]; out[1] = data[i + 1]; out[2] = data[i + 2];
+  };
+  const lines = corners.map((p, side) => {
+    const q = corners[(side + 1) % 4];
+    const len = dist(p, q);
+    const a = -(q.y - p.y) / len, b = (q.x - p.x) / len;
+    const original = { a, b, c: a * p.x + b * p.y };
+    if (onBorder[side]) return original;
+    const pts = [];
+    const u = [0, 0, 0], v = [0, 0, 0];
+    for (let k = 0; k < 60; k++) {
+      const f = 0.06 + (0.88 * k) / 59;
+      const mx = p.x + (q.x - p.x) * f, my = p.y + (q.y - p.y) * f;
+      let top = 0, atD = 0;
+      for (let d = -reach; d <= reach; d += step) {
+        let diff = 0;
+        // Average a few samples along the side to calm noise and grain.
+        for (let e = -2; e <= 2; e++) {
+          const ox = b * e * step, oy = -a * e * step;
+          at(mx + a * (d - step) + ox, my + b * (d - step) + oy, u);
+          at(mx + a * (d + step) + ox, my + b * (d + step) + oy, v);
+          diff += v[0] + v[1] + v[2] - u[0] - u[1] - u[2];
+        }
+        const s = Math.abs(diff) * (1 - 0.4 * Math.abs(d) / reach);
+        if (s > top) { top = s; atD = d; }
+      }
+      if (top > 60) pts.push({ t: f * len, d: atD });
+    }
+    if (pts.length < 20) return original;
+    // d = m*t + k, dropping outliers each round.
+    let m = 0, k = median(pts.map((o) => o.d)), keep = pts;
+    for (const tol of [reach * 0.6, reach * 0.35, reach * 0.2]) {
+      const near = pts.filter((o) => Math.abs(o.d - m * o.t - k) <= tol);
+      if (near.length < 18) break;
+      keep = near;
+      const n = keep.length;
+      const st = keep.reduce((s, o) => s + o.t, 0) / n, sd = keep.reduce((s, o) => s + o.d, 0) / n;
+      let num = 0, den = 0;
+      for (const o of keep) { num += (o.t - st) * (o.d - sd); den += (o.t - st) ** 2; }
+      m = den ? num / den : 0;
+      k = sd - m * st;
+    }
+    if (keep.length < 25) return original;
+    const p2 = { x: p.x + a * k, y: p.y + b * k };
+    const q2 = { x: q.x + a * (m * len + k), y: q.y + b * (m * len + k) };
+    const l2 = dist(p2, q2);
+    const a2 = -(q2.y - p2.y) / l2, b2 = (q2.x - p2.x) / l2;
+    return { a: a2, b: b2, c: a2 * p2.x + b2 * p2.y };
+  });
+  const out = corners.map((p, i) => {
+    const c = cross(lines[(i + 3) % 4], lines[i]);
+    return c && dist(c, p) < reach * 2.5 ? c : p;
+  });
+  return isConvex(out) ? out : corners;
+}
+
+function median(v) {
+  const s = [...v].sort((a, b) => a - b);
+  return s[s.length >> 1];
+}
+
+/* ------------------------------------------------------------------ */
+/* Flattening                                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Height / width of the real page, corrected for camera angle
+ * (Zhang & He, "Whiteboard scanning and image enhancement").
+ */
+function estimateRatio(corners, imgW, imgH) {
+  const [tl, tr, br, bl] = corners;
+  const flat = (dist(tl, bl) + dist(tr, br)) / (dist(tl, tr) + dist(bl, br));
+  const u0 = imgW / 2, v0 = imgH / 2;
+  const P = (p) => [p.x - u0, p.y - v0, 1];
+  const X = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const D = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const m1 = P(tl), m2 = P(tr), m3 = P(bl), m4 = P(br);
+  const k2 = D(X(m1, m4), m3) / D(X(m2, m4), m3);
+  const k3 = D(X(m1, m4), m2) / D(X(m3, m4), m2);
+  const n2 = m2.map((v, i) => k2 * v - m1[i]);
+  const n3 = m3.map((v, i) => k3 * v - m1[i]);
+  const f2 = -(n2[0] * n3[0] + n2[1] * n3[1]) / (n2[2] * n3[2]);
+  const size = Math.max(imgW, imgH);
+  // Near head-on shots have no usable perspective, so side lengths are better.
+  if (!Number.isFinite(f2) || f2 < (0.4 * size) ** 2 || f2 > (4 * size) ** 2) return flat;
+  const len = (n) => Math.sqrt((n[0] ** 2 + n[1] ** 2) / f2 + n[2] ** 2);
+  const ratio = len(n3) / len(n2);
+  return ratio > flat * 0.6 && ratio < flat * 1.7 ? ratio : flat;
+}
+
+/**
+ * Output shape for a page.
+ * @param paper "auto" | "a4" | "letter"
+ * @returns {{ ratio: number, points: [number, number] }} points = PDF page size
+ */
+function pageShape(corners, imgW, imgH, paper = "auto") {
+  const est = estimateRatio(corners, imgW, imgH);
+  const tall = est >= 1;
+  let kind = paper;
+  if (paper === "auto") {
+    const r = tall ? est : 1 / est;
+    kind = Math.abs(r / PAPER_RATIO.a4 - 1) < 0.045 ? "a4" : null;
+  }
+  if (kind) {
+    const ratio = tall ? PAPER_RATIO[kind] : 1 / PAPER_RATIO[kind];
+    const [a, b] = PAPER_POINTS[kind];
+    return { ratio, points: tall ? [a, b] : [b, a] };
+  }
+  return { ratio: est, points: tall ? [841.89 / est, 841.89] : [841.89, 841.89 * est] };
+}
+
+/** Cut the page out of the photo and flatten it. */
+function warpDocument(img, corners, { ratio, maxSide = 3508 } = {}) {
+  const [tl, tr, br, bl] = corners;
+  const r = ratio || estimateRatio(corners, img.width, img.height);
+  let w = Math.max(dist(tl, tr), dist(bl, br), Math.max(dist(tl, bl), dist(tr, br)) / r);
+  w = Math.min(w, maxSide, maxSide / r);
+  const W = Math.max(1, Math.round(w)), H = Math.max(1, Math.round(w * r));
+  const m = squareToQuad(corners);
+  const { data: src, width: sw, height: sh } = img;
+  const out = new Uint8ClampedArray(W * H * 4);
+  const ex = sw - 1.001, ey = sh - 1.001;
+  for (let y = 0, o = 0; y < H; y++) {
+    const v = (y + 0.5) / H;
+    for (let x = 0; x < W; x++, o += 4) {
+      const u = (x + 0.5) / W;
+      const z = m[6] * u + m[7] * v + 1;
+      const sx = clamp((m[0] * u + m[1] * v + m[2]) / z, 0, ex);
+      const sy = clamp((m[3] * u + m[4] * v + m[5]) / z, 0, ey);
+      const x0 = sx | 0, y0 = sy | 0;
+      const fx = sx - x0, fy = sy - y0;
+      const i = (y0 * sw + x0) * 4, j = i + sw * 4;
+      const a = (1 - fx) * (1 - fy), b = fx * (1 - fy), c = (1 - fx) * fy, d = fx * fy;
+      out[o] = src[i] * a + src[i + 4] * b + src[j] * c + src[j + 4] * d;
+      out[o + 1] = src[i + 1] * a + src[i + 5] * b + src[j + 1] * c + src[j + 5] * d;
+      out[o + 2] = src[i + 2] * a + src[i + 6] * b + src[j + 2] * c + src[j + 6] * d;
+      out[o + 3] = 255;
+    }
+  }
+  return { data: out, width: W, height: H };
+}
+
+/** Projective map from the unit square to a quad (Heckbert). */
+function squareToQuad([p0, p1, p2, p3]) {
+  const dx1 = p1.x - p2.x, dx2 = p3.x - p2.x, sx = p0.x - p1.x + p2.x - p3.x;
+  const dy1 = p1.y - p2.y, dy2 = p3.y - p2.y, sy = p0.y - p1.y + p2.y - p3.y;
+  const det = dx1 * dy2 - dx2 * dy1;
+  const g = (sx * dy2 - dx2 * sy) / det, h = (dx1 * sy - sx * dy1) / det;
+  return [
+    p1.x - p0.x + g * p1.x, p3.x - p0.x + h * p3.x, p0.x,
+    p1.y - p0.y + g * p1.y, p3.y - p0.y + h * p3.y, p0.y, g, h,
+  ];
+}
+
+/* ------------------------------------------------------------------ */
+/* Looks                                                               */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Clean up a flattened page in place.
+ * @param look "original" | "clean" | "grey" | "bw"
+ */
+function applyLook(img, look = "clean") {
+  if (look === "original") return img;
+  const { data, width: w, height: h } = img;
+  const light = paperLight(img);
+  // Levels after the lighting is evened out, as fractions of paper white.
+  const [lo, hi] = look === "bw" ? [0.56, 0.76] : [0.12, 0.93];
+  const curve = new Uint8ClampedArray(1025);
+  for (let i = 0; i <= 1024; i++) curve[i] = 255 * clamp((i / 1024 - lo) / (hi - lo), 0, 1);
+
+  const { gw, gh, planes } = light;
+  const row = [new Float32Array(gw), new Float32Array(gw), new Float32Array(gw)];
+  for (let y = 0, o = 0; y < h; y++) {
+    const gy = clamp(((y + 0.5) * gh) / h - 0.5, 0, gh - 1.001);
+    const y0 = gy | 0, fy = gy - y0;
+    for (let c = 0; c < 3; c++) {
+      for (let x = 0; x < gw; x++) row[c][x] = planes[c][y0 * gw + x] * (1 - fy) + planes[c][(y0 + 1) * gw + x] * fy;
+    }
+    for (let x = 0; x < w; x++, o += 4) {
+      const gx = clamp(((x + 0.5) * gw) / w - 0.5, 0, gw - 1.001);
+      const x0 = gx | 0, fx = gx - x0;
+      const r = data[o] / (row[0][x0] * (1 - fx) + row[0][x0 + 1] * fx);
+      const g = data[o + 1] / (row[1][x0] * (1 - fx) + row[1][x0 + 1] * fx);
+      const b = data[o + 2] / (row[2][x0] * (1 - fx) + row[2][x0 + 1] * fx);
+      if (look === "clean") {
+        data[o] = curve[Math.min(1024, (r * 1024) | 0)];
+        data[o + 1] = curve[Math.min(1024, (g * 1024) | 0)];
+        data[o + 2] = curve[Math.min(1024, (b * 1024) | 0)];
+      } else {
+        const l = curve[Math.min(1024, ((0.3 * r + 0.59 * g + 0.11 * b) * 1024) | 0)];
+        data[o] = data[o + 1] = data[o + 2] = l;
+      }
+    }
+  }
+  return img;
+}
+
+/** Estimate how bright blank paper is across the page (shadows, lamp colour). */
+function paperLight({ data, width: w, height: h }) {
+  const cell = Math.max(2, Math.round(Math.max(w, h) / 90));
+  const gw = Math.max(2, Math.ceil(w / cell)), gh = Math.max(2, Math.ceil(h / cell));
+  const stride = Math.max(1, cell >> 3);
+  const planes = [0, 1, 2].map((c) => {
+    let p = new Float32Array(gw * gh);
+    for (let gy = 0; gy < gh; gy++) {
+      for (let gx = 0; gx < gw; gx++) {
+        const hist = new Uint16Array(64);
+        let n = 0;
+        const yEnd = Math.min(h, Math.floor(((gy + 1) * h) / gh)), xEnd = Math.min(w, Math.floor(((gx + 1) * w) / gw));
+        for (let y = Math.floor((gy * h) / gh); y < yEnd; y += stride) {
+          for (let x = Math.floor((gx * w) / gw); x < xEnd; x += stride) { hist[data[(y * w + x) * 4 + c] >> 2]++; n++; }
+        }
+        let k = 63;
+        for (let seen = 0; k > 0 && (seen += hist[k]) < n * 0.25; k--);
+        p[gy * gw + gx] = k * 4 + 2;
+      }
+    }
+    // Floor keeps photos and dark blocks from being bleached to white.
+    const bright = Float32Array.from(p).sort()[Math.floor(p.length * 0.85)];
+    p = close(p, gw, gh, 4);
+    for (let i = 0; i < 4; i++) p = blur(p, gw, gh);
+    return p.map((v) => Math.max(v, bright * 0.45, 24));
+  });
+  return { gw, gh, planes };
+}
+
+/* ------------------------------------------------------------------ */
+/* Files                                                               */
+/* ------------------------------------------------------------------ */
+
+/** Build a PDF. pages: [{ jpeg: Uint8Array, width, height, points: [w, h] }] */
+function buildPdf(pages, title = "Scan") {
+  const enc = new TextEncoder();
+  const parts = [];
+  const offsets = [];
+  let size = 0;
+  const push = (v) => { const b = typeof v === "string" ? enc.encode(v) : v; parts.push(b); size += b.length; };
+  const obj = (id, body) => { offsets[id] = size; push(`${id} 0 obj\n${body}\nendobj\n`); };
+  const stream = (id, dict, bytes) => {
+    offsets[id] = size;
+    push(`${id} 0 obj\n<< ${dict} /Length ${bytes.length} >>\nstream\n`); push(bytes); push("\nendstream\nendobj\n");
+  };
+  const hexTitle = "FEFF" + Array.from({ length: title.length }, (_, i) => title.charCodeAt(i).toString(16).padStart(4, "0")).join("");
+
+  push("%PDF-1.4\n%âã\n");
+  obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+  obj(2, `<< /Type /Pages /Count ${pages.length} /Kids [${pages.map((_, i) => `${4 + i * 3} 0 R`).join(" ")}] >>`);
+  obj(3, `<< /Title <${hexTitle}> >>`);
+  pages.forEach((p, i) => {
+    const id = 4 + i * 3;
+    const [w, h] = p.points.map((v) => v.toFixed(2));
+    obj(id, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${w} ${h}] /Resources << /XObject << /I ${id + 2} 0 R >> >> /Contents ${id + 1} 0 R >>`);
+    stream(id + 1, "", enc.encode(`q ${w} 0 0 ${h} 0 0 cm /I Do Q`));
+    stream(id + 2, `/Type /XObject /Subtype /Image /Width ${p.width} /Height ${p.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode`, p.jpeg);
+  });
+  const start = size;
+  push(`xref\n0 ${offsets.length}\n0000000000 65535 f \n`);
+  for (let i = 1; i < offsets.length; i++) push(`${String(offsets[i]).padStart(10, "0")} 00000 n \n`);
+  push(`trailer\n<< /Size ${offsets.length} /Root 1 0 R /Info 3 0 R >>\nstartxref\n${start}\n%%EOF\n`);
+  return new Blob(parts, { type: "application/pdf" });
+}
+
+/** Build an uncompressed ZIP (images are already compressed). files: [{ name, bytes }] */
+function buildZip(files) {
+  const enc = new TextEncoder();
+  const now = new Date();
+  const time = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+  const day = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+  const body = [], index = [];
+  let offset = 0, indexSize = 0;
+  for (const { name, bytes } of files) {
+    const n = enc.encode(name);
+    const common = [20, 0x0800, 0, time, day];
+    const crc = crc32(bytes);
+    const local = new DataView(new ArrayBuffer(30));
+    local.setUint32(0, 0x04034b50, true);
+    common.forEach((v, i) => local.setUint16(4 + i * 2, v, true));
+    local.setUint32(14, crc, true); local.setUint32(18, bytes.length, true); local.setUint32(22, bytes.length, true);
+    local.setUint16(26, n.length, true);
+    const entry = new DataView(new ArrayBuffer(46));
+    entry.setUint32(0, 0x02014b50, true); entry.setUint16(4, 20, true);
+    common.forEach((v, i) => entry.setUint16(6 + i * 2, v, true));
+    entry.setUint32(16, crc, true); entry.setUint32(20, bytes.length, true); entry.setUint32(24, bytes.length, true);
+    entry.setUint16(28, n.length, true); entry.setUint32(42, offset, true);
+    body.push(local.buffer, n, bytes);
+    index.push(entry.buffer, n);
+    offset += 30 + n.length + bytes.length;
+    indexSize += 46 + n.length;
+  }
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
+  end.setUint32(12, indexSize, true); end.setUint32(16, offset, true);
+  return new Blob([...body, ...index, end.buffer], { type: "application/zip" });
+}
+
+let crcTable;
+function crc32(bytes) {
+  crcTable ||= Uint32Array.from({ length: 256 }, (_, n) => {
+    for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
+    return n;
+  });
+  let c = ~0;
+  for (let i = 0; i < bytes.length; i++) c = crcTable[(c ^ bytes[i]) & 255] ^ (c >>> 8);
+  return ~c >>> 0;
+}
+/**
+ * <doc-scanner>: upload or photograph pages, fix the edges, export.
+ * Everything runs in the browser; no photo leaves the device.
+ *
+ * Event:  "scan-export"  detail = { blob, filename, format, pages }
+ *         Call event.preventDefault() to handle the file yourself (for example
+ *         upload it) instead of downloading it.
+ * Method: addFiles(files)
+ * Theme:  CSS variables, all optional. See theme.css.
+ *         --scan-accent (button and edges), --scan-edge (edges only),
+ *         --scan-accent-text, --scan-ink, --scan-panel, --scan-mat, --scan-font
+ */
+
+const WORK_SIZE = 1600; // long side kept in memory for editing
+const FULL_SIZE = 4096; // long side read at export; stays inside iOS canvas limits
+const QUALITY = { high: { maxSide: 3508, jpeg: 0.88 }, small: { maxSide: 2000, jpeg: 0.68 } };
+const LOOKS = { clean: "Clean", bw: "B&amp;W", grey: "Grey", original: "Original" };
+const CORNER_NAMES = ["Top left", "Top right", "Bottom right", "Bottom left"];
+const SIDE_NAMES = ["Top", "Right", "Bottom", "Left"];
+
+const icon = (d) => `<svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const ICONS = {
+  auto: icon("M3 7V3h4M13 3h4v4M17 13v4h-4M7 17H3v-4M7 7h6v6H7z"),
+  full: icon("M3 3h14v14H3z"),
+  rotate: icon("M16 10a6 6 0 1 1-2-4.5M16 2.5V6h-3.5"),
+  earlier: icon("M12 4l-6 6 6 6"),
+  later: icon("M8 4l6 6-6 6"),
+  remove: icon("M4 5.5h12M8 5.5V3.5h4v2M5.5 5.5l.8 11h7.4l.8-11"),
+};
+
+const STYLE = `
+:host { --accent: var(--scan-accent, #ffd02e); --edge: var(--scan-edge, var(--accent));
+  --on-accent: var(--scan-accent-text, #12302d); --on-edge: #12302d; --ink: var(--scan-ink, #12302d); --panel: var(--scan-panel, #fff);
+  --mat: var(--scan-mat, #1c524b); --line: color-mix(in srgb, var(--ink) 18%, var(--panel));
+  --soft: color-mix(in srgb, var(--ink) 7%, var(--panel)); --muted: color-mix(in srgb, var(--ink) 72%, var(--panel));
+  display: block; height: 100%; min-height: 480px; container-type: inline-size; color: var(--ink);
+  font: 15px/1.4 var(--scan-font, system-ui, sans-serif); }
+/* Dark or white text, whichever reads better on the chosen colour. */
+@supports (color: oklch(from red l c h)) {
+  :host { --on-accent: var(--scan-accent-text, oklch(from var(--accent) clamp(.28, (.68 - l) * 1000, 1) 0 0));
+    --on-edge: oklch(from var(--edge) clamp(.28, (.68 - l) * 1000, 1) 0 0); }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; touch-action: manipulation; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; box-shadow: 0 0 0 2px var(--ink); }
+
+.app { height: 100%; display: grid; grid-template: "tabs" auto "stage" minmax(0, 1fr) "strip" auto "panel" auto / minmax(0, 1fr); background: var(--panel); }
+.mat { background-color: var(--mat); background-image:
+  linear-gradient(rgb(255 255 255 / .13) 1px, transparent 1px), linear-gradient(90deg, rgb(255 255 255 / .13) 1px, transparent 1px),
+  linear-gradient(rgb(255 255 255 / .05) 1px, transparent 1px), linear-gradient(90deg, rgb(255 255 255 / .05) 1px, transparent 1px);
+  background-size: 100px 100px, 100px 100px, 20px 20px, 20px 20px; }
+
+.empty { height: 100%; display: grid; place-items: center; padding: 24px; }
+.sheet { width: min(100%, 420px); aspect-ratio: 1 / 1.1; max-height: 100%; display: flex; flex-direction: column; justify-content: center; gap: 12px;
+  padding: 32px; position: relative; color: #fff; }
+.sheet::before { content: ""; position: absolute; inset: 0; pointer-events: none; --c: var(--edge);
+  background: linear-gradient(var(--c) 0 0) 0 0/44px 3px, linear-gradient(var(--c) 0 0) 0 0/3px 44px,
+    linear-gradient(var(--c) 0 0) 100% 0/44px 3px, linear-gradient(var(--c) 0 0) 100% 0/3px 44px,
+    linear-gradient(var(--c) 0 0) 0 100%/44px 3px, linear-gradient(var(--c) 0 0) 0 100%/3px 44px,
+    linear-gradient(var(--c) 0 0) 100% 100%/44px 3px, linear-gradient(var(--c) 0 0) 100% 100%/3px 44px; background-repeat: no-repeat; transition: inset .15s; }
+.dragging .sheet::before { inset: -12px; }
+.sheet h2 { margin: 0; font-size: 28px; line-height: 1.15; font-weight: 650; letter-spacing: -.01em; text-wrap: balance; }
+.sheet p { margin: 0 0 8px; max-width: 34ch; }
+.primary { border: 0; border-radius: 8px; background: var(--accent); color: var(--on-accent); font-weight: 650; padding: 13px 18px; min-height: 48px; }
+.primary:disabled { opacity: .6; cursor: progress; }
+.ghost { border: 1px solid rgb(255 255 255 / .55); border-radius: 8px; background: none; color: #fff; padding: 12px 18px; min-height: 48px; }
+.camera { display: none; }
+@media (pointer: coarse) { .camera { display: block; } }
+
+.tabs { grid-area: tabs; display: flex; }
+.tabs button { flex: 1; min-height: 46px; border: 0; background: none; border-bottom: 3px solid transparent; color: var(--muted); }
+.tabs button[aria-pressed=true] { color: var(--ink); font-weight: 650; border-color: var(--ink); }
+
+.stage { grid-area: stage; position: relative; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+.photo { position: relative; flex: 1; min-height: 0; }
+.photo > canvas.view, .photo > svg { position: absolute; }
+.photo > svg { overflow: visible; touch-action: none; }
+.shade { fill: rgb(5 25 22 / .5); fill-rule: evenodd; pointer-events: none; }
+.outline { fill: none; stroke: var(--edge); stroke-width: 2.5; stroke-linejoin: round; pointer-events: none; }
+.handle { cursor: grab; touch-action: none; outline: none; }
+.handle .hit { fill: transparent; }
+.handle .dot { fill: var(--edge); stroke: var(--on-edge); stroke-width: 2; }
+.handle:focus-visible .dot { stroke: #fff; stroke-width: 4; }
+.handle:active { cursor: grabbing; }
+.loupe { position: absolute; top: 12px; width: 132px; height: 132px; border-radius: 50%; border: 3px solid var(--edge); background: #12302d; pointer-events: none; }
+.tools { display: flex; justify-content: center; flex-wrap: wrap; gap: 2px; padding: 6px 8px; background: rgb(5 25 22 / .55); color: #fff; }
+.tools button { display: flex; align-items: center; gap: 7px; min-height: 44px; padding: 0 12px; border: 0; border-radius: 6px; background: none; font-size: 14px; }
+.tools button:hover { background: rgb(255 255 255 / .14); }
+.tools button:disabled { opacity: .35; cursor: default; background: none; }
+.note { margin: 0; padding: 10px 16px; background: var(--accent); color: var(--on-accent); text-align: center; }
+
+.result { grid-area: stage; min-height: 0; padding: 20px; display: grid; place-items: center; background: var(--soft); position: relative; }
+.result canvas { position: absolute; inset: 20px; margin: auto; max-width: calc(100% - 40px); max-height: calc(100% - 40px); box-shadow: 0 1px 2px rgb(0 0 0 / .25), 0 10px 28px rgb(0 0 0 / .14); background: #fff; }
+
+.strip { grid-area: strip; display: flex; gap: 8px; padding: 10px 14px; overflow-x: auto; border-top: 1px solid var(--line); }
+.strip button { flex: none; width: 52px; height: 64px; padding: 3px; border: 2px solid var(--line); border-radius: 5px; background: var(--soft); position: relative; display: grid; place-items: center; }
+.strip button[aria-current=true] { border-color: var(--ink); }
+.strip canvas { max-width: 42px; max-height: 54px; display: block; }
+.strip span { position: absolute; right: 2px; bottom: 2px; font-size: 11px; line-height: 16px; min-width: 16px; padding: 0 3px; border-radius: 3px; background: var(--ink); color: var(--panel); text-align: center; }
+.strip .add { border-style: dashed; font-size: 12px; line-height: 1.2; width: 64px; }
+
+.panel { grid-area: panel; padding: 14px; display: grid; gap: 12px; border-top: 1px solid var(--line); }
+.looks { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; border: 0; margin: 0; padding: 0; }
+.looks legend, .field { font-size: 13px; color: var(--muted); }
+.looks legend { padding: 0 0 6px; }
+.looks button { border: 2px solid var(--line); border-radius: 6px; background: var(--panel); padding: 0 0 6px; font-size: 13px; overflow: hidden; }
+.looks button[aria-pressed=true] { border-color: var(--ink); font-weight: 650; }
+.looks canvas { display: block; width: 100%; height: 58px; object-fit: cover; object-position: 50% 20%; margin-bottom: 6px; }
+.fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.field { display: grid; gap: 4px; }
+.field input, .field select { width: 100%; min-width: 0; height: 44px; padding: 0 10px; font-size: 16px; color: var(--ink); border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+.field.name { grid-column: 1 / -1; }
+.error { margin: 0; color: color-mix(in srgb, #e0301a 70%, var(--ink)); }
+
+@container (max-width: 819px) {
+  .app[data-tab=edges] .result, .app[data-tab=result] .stage { visibility: hidden; }
+  .app[data-tab=edges] .looks, .app[data-tab=edges] .fields { display: none; }
+  .tools { flex-wrap: nowrap; gap: 0; padding: 4px; }
+  .tools button { flex: 1 1 0; min-width: 0; flex-direction: column; justify-content: center; gap: 3px; min-height: 52px; padding: 0; font-size: 11px; white-space: nowrap; }
+}
+@container (min-width: 820px) {
+  .app { grid-template: "stage result" minmax(0, 1fr) "stage panel" auto "strip panel" auto / minmax(0, 1fr) minmax(340px, 420px); }
+  .tabs, .tools .short { display: none; }
+  .result { grid-area: result; }
+  .panel { padding: 18px 20px 20px; }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+`;
+
+const HTML = `
+<style>${STYLE}</style>
+<input type="file" accept="image/*" multiple hidden class="pick">
+<input type="file" accept="image/*" capture="environment" hidden class="shoot">
+<div class="empty mat">
+  <div class="sheet">
+    <h2>Scan a document</h2>
+    <p>Add photos of your pages. You can fix the edges before you export.</p>
+    <button class="primary choose">Choose photos</button>
+    <button class="ghost camera">Take a photo</button>
+    <p class="empty-status" role="status">Photos stay on this device.</p>
+  </div>
+</div>
+<div class="app" data-tab="edges" hidden>
+  <div class="tabs">
+    <button data-tab="edges" aria-pressed="true">Edges</button>
+    <button data-tab="result" aria-pressed="false">Result</button>
+  </div>
+  <section class="stage mat" aria-label="Page edges">
+    <p class="note" role="status" hidden></p>
+    <div class="photo">
+      <canvas class="view"></canvas>
+      <svg><path class="shade"/><path class="outline"/></svg>
+      <canvas class="loupe" width="264" height="264" hidden></canvas>
+    </div>
+    <div class="tools">
+      <button data-do="auto" title="Find edges">${ICONS.auto}<span>Find edges</span></button>
+      <button data-do="full" title="Whole photo">${ICONS.full}<span>Whole photo</span></button>
+      <button data-do="rotate" title="Rotate">${ICONS.rotate}<span>Rotate</span></button>
+      <button data-do="earlier" title="Move page earlier" aria-label="Move page earlier">${ICONS.earlier}<span class="short">Earlier</span></button>
+      <button data-do="later" title="Move page later" aria-label="Move page later">${ICONS.later}<span class="short">Later</span></button>
+      <button data-do="remove" title="Remove page" aria-label="Remove page">${ICONS.remove}<span class="short">Remove</span></button>
+    </div>
+  </section>
+  <section class="result" aria-label="Result"><canvas></canvas></section>
+  <nav class="strip" aria-label="Pages"></nav>
+  <section class="panel" aria-label="Export">
+    <fieldset class="looks"><legend>Look</legend>${Object.entries(LOOKS).map(([k, v]) => `<button data-look="${k}"><canvas></canvas>${v}</button>`).join("")}</fieldset>
+    <div class="fields">
+      <label class="field name">File name<input class="filename" maxlength="120" autocomplete="off"></label>
+      <label class="field">Format<select class="format"><option value="pdf">PDF</option><option value="jpg">JPG</option><option value="png">PNG</option></select></label>
+      <label class="field">Paper<select class="paper"><option value="auto">Auto</option><option value="a4">A4</option><option value="letter">Letter</option></select></label>
+      <label class="field">Quality<select class="quality"><option value="high">High</option><option value="small">Small file</option></select></label>
+    </div>
+    <p class="error" role="alert" hidden></p>
+    <button class="primary export"></button>
+  </section>
+</div>`;
+
+const Base = globalThis.HTMLElement ?? class {}; // lets server rendering import this file
+
+class DocScanner extends Base {
+  #pages = [];
+  #current = 0;
+  #look = "clean";
+  #busy = false;
+  #frame = 0;
+  #view = { scale: 1 };
+
+  connectedCallback() {
+    if (this.shadowRoot) { this.#resize.observe(this.$(".photo")); return; }
+    this.attachShadow({ mode: "open" }).innerHTML = HTML;
+    this.$(".filename").value = `Scan ${new Date().toLocaleDateString("sv")}`;
+    this.#buildHandles();
+    this.#bind();
+    this.#resize.observe(this.$(".photo"));
+  }
+
+  disconnectedCallback() { this.#resize.disconnect(); }
+
+  $(s) { return this.shadowRoot.querySelector(s); }
+  $$(s) { return [...this.shadowRoot.querySelectorAll(s)]; }
+  get #page() { return this.#pages[this.#current]; }
+  #resize = globalThis.ResizeObserver ? new ResizeObserver(() => this.#page && this.#layout()) : null;
+
+  /* ---------- adding pages ---------- */
+
+  async addFiles(files) {
+    const list = [...files].filter((f) => f.type.startsWith("image/") || /\.(heic|heif)$/i.test(f.name));
+    if (!list.length) { this.#fail("Choose a photo, such as a JPG or PNG."); return; }
+    this.#fail("");
+    const failed = [];
+    for (const [i, file] of list.entries()) {
+      this.#status(list.length > 1 ? `Opening ${i + 1} of ${list.length}…` : "Opening…");
+      await pause();
+      try {
+        const canvas = await decode(file, WORK_SIZE);
+        const page = { file, canvas, image: pixels(canvas), turn: 0 };
+        this.#detect(page);
+        this.#pages.push(page);
+        this.#current = this.#pages.length - 1;
+        this.#render();
+      } catch (e) {
+        console.warn("doc-scanner:", file.name, e);
+        failed.push(file);
+      }
+    }
+    this.#status("Photos stay on this device.");
+    if (failed.length) {
+      const heic = failed.some((f) => /hei[cf]/i.test(f.type + f.name));
+      this.#fail(heic
+        ? "This browser can't open HEIC photos. Save them as JPG, then add them again."
+        : `Couldn't open ${failed.map((f) => f.name).join(", ")}. Save it as JPG or PNG, then add it again.`);
+    }
+  }
+
+  #detect(page) {
+    const { corners, found } = detectDocument(page.image);
+    page.corners = corners;
+    page.missed = !found;
+  }
+
+  /* ---------- drawing ---------- */
+
+  #render() {
+    const any = this.#pages.length > 0;
+    this.$(".empty").hidden = any;
+    this.$(".app").hidden = !any;
+    if (!any) return;
+    this.#layout();
+    this.#preview();
+    this.#strip();
+  }
+
+  #layout() {
+    const page = this.#page;
+    const box = this.$(".photo");
+    const pad = 26;
+    const availW = box.clientWidth - pad * 2, availH = box.clientHeight - pad * 2;
+    if (availW <= 0 || availH <= 0) return;
+    const scale = Math.min(availW / page.canvas.width, availH / page.canvas.height);
+    const w = page.canvas.width * scale, h = page.canvas.height * scale;
+    const left = (box.clientWidth - w) / 2, top = (box.clientHeight - h) / 2;
+    this.#view = { scale, left, top, w, h };
+    const view = this.$(".view");
+    const dpr = Math.min(2, devicePixelRatio || 1);
+    view.width = Math.round(w * dpr); view.height = Math.round(h * dpr);
+    const ctx = view.getContext("2d");
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(page.canvas, 0, 0, view.width, view.height);
+    for (const el of [view, this.$(".photo > svg")]) {
+      Object.assign(el.style, { left: `${left}px`, top: `${top}px`, width: `${w}px`, height: `${h}px` });
+    }
+    this.#drawEdges();
+    const note = this.$(".note");
+    note.hidden = !page.missed;
+    note.textContent = page.missed ? "No clear page edges found. Drag the corners to fit your page." : "";
+  }
+
+  #drawEdges() {
+    const { scale, w, h } = this.#view;
+    const p = this.#page.corners.map((c) => ({ x: (c.x + 0.5) * scale, y: (c.y + 0.5) * scale }));
+    const path = `M${p.map((c) => `${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join("L")}Z`;
+    this.$(".outline").setAttribute("d", path);
+    this.$(".shade").setAttribute("d", `M0 0H${w}V${h}H0Z${path}`);
+    this.handles.forEach((el, i) => {
+      const a = p[i % 4], b = p[(i + 1) % 4];
+      const at = i < 4 ? a : { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      const angle = i < 4 ? 0 : (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI;
+      el.setAttribute("transform", `translate(${at.x.toFixed(1)} ${at.y.toFixed(1)}) rotate(${angle.toFixed(1)})`);
+    });
+  }
+
+  /** Flatten a page. image may be larger than the working copy. */
+  #flatten(page, image, maxSide) {
+    const k = image.width / page.canvas.width;
+    const full = page.corners.map((c) => ({ x: (c.x + 0.5) * k - 0.5, y: (c.y + 0.5) * k - 0.5 }));
+    // Rotating just changes which corner counts as the top left.
+    const corners = full.map((_, i) => full[(i + 4 - page.turn) % 4]);
+    const shape = pageShape(corners, image.width, image.height, this.$(".paper").value);
+    return { out: warpDocument(image, corners, { ratio: shape.ratio, maxSide }), points: shape.points };
+  }
+
+  #preview(fast = false) {
+    cancelAnimationFrame(this.#frame);
+    this.#frame = requestAnimationFrame(() => {
+      const page = this.#page;
+      if (!page) return;
+      const { out } = this.#flatten(page, page.image, fast ? 520 : 1300);
+      if (!fast) {
+        const thumb = this.#flatten(page, page.image, 260).out;
+        for (const b of this.$$("[data-look]")) {
+          const copy = { ...thumb, data: new Uint8ClampedArray(thumb.data) };
+          paint(b.querySelector("canvas"), applyLook(copy, b.dataset.look));
+          b.setAttribute("aria-pressed", b.dataset.look === this.#look);
+        }
+        page.thumb = { ...thumb, data: new Uint8ClampedArray(thumb.data) };
+        this.#strip();
+      }
+      paint(this.$(".result canvas"), applyLook(out, this.#look));
+    });
+  }
+
+  #strip() {
+    const strip = this.$(".strip");
+    const focused = this.shadowRoot.activeElement?.parentElement === strip;
+    strip.replaceChildren(...this.#pages.map((page, i) => {
+      const b = document.createElement("button");
+      b.dataset.page = i;
+      b.setAttribute("aria-label", `Page ${i + 1}`);
+      if (i === this.#current) b.setAttribute("aria-current", "true");
+      const c = document.createElement("canvas");
+      if (page.thumb) paint(c, applyLook({ ...page.thumb, data: new Uint8ClampedArray(page.thumb.data) }, this.#look));
+      const n = document.createElement("span");
+      n.textContent = i + 1;
+      b.append(c, n);
+      return b;
+    }));
+    const add = document.createElement("button");
+    add.className = "add";
+    add.textContent = "Add pages";
+    strip.append(add);
+    if (focused) strip.children[this.#current].focus();
+    const n = this.#pages.length;
+    this.$("[data-do=earlier]").hidden = this.$("[data-do=later]").hidden = n < 2;
+    this.$("[data-do=earlier]").disabled = this.#current === 0;
+    this.$("[data-do=later]").disabled = this.#current === n - 1;
+    this.#label();
+  }
+
+  #label() {
+    const n = this.#pages.length;
+    if (!this.#busy) this.$(".export").textContent = `Export ${this.$(".format").value.toUpperCase()}${n > 1 ? ` (${n} pages)` : ""}`;
+  }
+
+  /* ---------- editing ---------- */
+
+  #buildHandles() {
+    const NS = "http://www.w3.org/2000/svg";
+    const make = (tag, attrs) => {
+      const el = document.createElementNS(NS, tag);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      return el;
+    };
+    const handles = [...CORNER_NAMES.map((n) => `${n} corner`), ...SIDE_NAMES.map((n) => `${n} side`)].map((label, i) => {
+      const g = make("g", { class: "handle", tabindex: 0, role: "button", "aria-label": `${label}. Use arrow keys to move.` });
+      g.append(
+        make("circle", { class: "hit", r: i < 4 ? 26 : 20 }),
+        i < 4 ? make("circle", { class: "dot", r: 10 }) : make("rect", { class: "dot", x: -13, y: -5, width: 26, height: 10, rx: 5 }),
+      );
+      g.index = i;
+      return g;
+    });
+    this.handles = handles;
+    this.$(".photo > svg").append(...handles.slice(4), ...handles.slice(0, 4)); // corners on top
+  }
+
+  /** Move corner 0-3 or side 4-7 by dx, dy photo pixels from a starting shape. */
+  #move(index, start, dx, dy) {
+    const { width, height } = this.#page.canvas;
+    const inside = (p) => ({ x: Math.min(width - 1, Math.max(0, p.x)), y: Math.min(height - 1, Math.max(0, p.y)) });
+    const next = start.map((p) => ({ ...p }));
+    if (index < 4) {
+      next[index] = inside({ x: start[index].x + dx, y: start[index].y + dy });
+    } else {
+      // Slide the side along its neighbours so the other three stay put.
+      const i = index - 4, a = start[i], b = start[(i + 1) % 4];
+      const before = start[(i + 3) % 4], after = start[(i + 2) % 4];
+      const a2 = { x: a.x + dx, y: a.y + dy }, b2 = { x: b.x + dx, y: b.y + dy };
+      next[i] = inside(meet(a2, b2, before, a) || a2);
+      next[(i + 1) % 4] = inside(meet(a2, b2, after, b) || b2);
+    }
+    if (!isConvex(next)) return;
+    this.#page.corners = next;
+    this.#page.missed = false;
+    this.#drawEdges();
+    this.#preview(true);
+  }
+
+  #loupe(index, show) {
+    const el = this.$(".loupe");
+    el.hidden = !show;
+    if (!show) return;
+    const { corners, canvas } = this.#page;
+    const { scale, left, top } = this.#view;
+    const a = corners[index % 4], b = corners[(index + 1) % 4];
+    const c = index < 4 ? a : { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    const box = this.$(".photo");
+    const onLeft = left + c.x * scale < box.clientWidth / 2 && top + c.y * scale < 220;
+    el.style.left = onLeft ? "auto" : "12px";
+    el.style.right = onLeft ? "12px" : "auto";
+    const ctx = el.getContext("2d");
+    const size = el.width, zoom = Math.max(2.5 * scale * (size / 132), size / 400);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, size, size);
+    ctx.setTransform(zoom, 0, 0, zoom, size / 2 - c.x * zoom, size / 2 - c.y * zoom);
+    ctx.drawImage(canvas, 0, 0);
+    ctx.beginPath();
+    corners.forEach((p) => ctx.lineTo(p.x, p.y));
+    ctx.closePath();
+    ctx.lineWidth = 3 / zoom;
+    ctx.strokeStyle = getComputedStyle(this.$(".outline")).stroke;
+    ctx.stroke();
+  }
+
+  #bind() {
+    const on = (sel, type, fn) => this.$(sel).addEventListener(type, fn);
+    for (const sel of [".pick", ".shoot"]) {
+      on(sel, "change", (e) => { const files = [...e.target.files]; e.target.value = ""; if (files.length) this.addFiles(files); });
+    }
+    on(".choose", "click", () => this.$(".pick").click());
+    on(".camera", "click", () => this.$(".shoot").click());
+
+    let depth = 0;
+    const drag = (n) => { depth = n; this.$(".empty").classList.toggle("dragging", n > 0); };
+    this.addEventListener("dragenter", () => drag(depth + 1));
+    this.addEventListener("dragleave", () => drag(Math.max(0, depth - 1)));
+    this.addEventListener("dragover", (e) => e.preventDefault());
+    this.addEventListener("drop", (e) => { e.preventDefault(); drag(0); if (!this.#busy && e.dataTransfer.files.length) this.addFiles(e.dataTransfer.files); });
+
+    for (const handle of this.handles) {
+      let start = null;
+      const end = () => {
+        if (!start) return;
+        start = null;
+        this.#loupe(handle.index, false);
+        this.#layout();
+        this.#preview();
+      };
+      handle.addEventListener("pointerdown", (e) => {
+        if (e.button || this.#busy) return;
+        e.preventDefault();
+        handle.focus({ focusVisible: false });
+        handle.setPointerCapture(e.pointerId);
+        start = { x: e.clientX, y: e.clientY, corners: this.#page.corners };
+        this.#loupe(handle.index, true);
+      });
+      handle.addEventListener("pointermove", (e) => {
+        if (!start) return;
+        const { scale } = this.#view;
+        this.#move(handle.index, start.corners, (e.clientX - start.x) / scale, (e.clientY - start.y) / scale);
+        this.#loupe(handle.index, true);
+      });
+      handle.addEventListener("pointerup", end);
+      handle.addEventListener("pointercancel", end);
+      handle.addEventListener("keydown", (e) => {
+        const dir = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+        if (!dir || this.#busy) return;
+        e.preventDefault();
+        const step = (e.shiftKey ? 10 : 1) / this.#view.scale;
+        this.#move(handle.index, this.#page.corners, dir[0] * step, dir[1] * step);
+        this.#loupe(handle.index, true);
+      });
+      handle.addEventListener("keyup", (e) => { if (e.key.startsWith("Arrow")) this.#preview(); });
+      handle.addEventListener("blur", () => this.#loupe(handle.index, false));
+    }
+
+    on(".tools", "click", (e) => {
+      const action = e.target.closest("button")?.dataset.do;
+      if (!action || this.#busy) return;
+      const page = this.#page, i = this.#current;
+      if (action === "auto") this.#detect(page);
+      if (action === "full") { page.corners = frameCorners(page.canvas.width, page.canvas.height); page.missed = false; }
+      if (action === "rotate") page.turn = (page.turn + 1) % 4;
+      if (action === "earlier" || action === "later") {
+        this.#current += action === "later" ? 1 : -1;
+        this.#pages.splice(i, 1);
+        this.#pages.splice(this.#current, 0, page);
+      }
+      if (action === "remove") {
+        this.#pages.splice(i, 1);
+        this.#current = Math.max(0, Math.min(i, this.#pages.length - 1));
+      }
+      this.#render();
+    });
+
+    on(".strip", "click", (e) => {
+      const b = e.target.closest("button");
+      if (!b || this.#busy) return;
+      if (b.classList.contains("add")) { this.$(".pick").click(); return; }
+      this.#current = +b.dataset.page;
+      this.#render();
+    });
+    on(".tabs", "click", (e) => {
+      const tab = e.target.closest("button")?.dataset.tab;
+      if (!tab) return;
+      this.$(".app").dataset.tab = tab;
+      for (const b of this.$$(".tabs button")) b.setAttribute("aria-pressed", b.dataset.tab === tab);
+    });
+    on(".looks", "click", (e) => {
+      const look = e.target.closest("button")?.dataset.look;
+      if (look) { this.#look = look; this.#preview(); }
+    });
+    on(".paper", "change", () => this.#preview());
+    on(".format", "change", () => this.#label());
+    on(".export", "click", () => this.#export());
+  }
+
+  /* ---------- export ---------- */
+
+  async #export() {
+    if (this.#busy) return;
+    this.#busy = true;
+    this.#fail("");
+    const button = this.$(".export");
+    button.disabled = true;
+    const format = this.$(".format").value;
+    const { maxSide, jpeg } = QUALITY[this.$(".quality").value];
+    const name = this.$(".filename").value.replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ").trim() || "Scan";
+    try {
+      const done = [];
+      for (const [i, page] of this.#pages.entries()) {
+        button.textContent = this.#pages.length > 1 ? `Exporting ${i + 1} of ${this.#pages.length}…` : "Exporting…";
+        await pause();
+        const canvas = await decode(page.file, FULL_SIZE);
+        const { out, points } = this.#flatten(page, pixels(canvas), maxSide);
+        release(canvas);
+        applyLook(out, this.#look);
+        const sheet = paint(document.createElement("canvas"), out);
+        const blob = await new Promise((ok, no) => sheet.toBlob((b) => (b ? ok(b) : no(new Error("encode failed"))), format === "png" ? "image/png" : "image/jpeg", jpeg));
+        release(sheet);
+        done.push({ bytes: new Uint8Array(await blob.arrayBuffer()), type: blob.type, width: out.width, height: out.height, points });
+      }
+      let blob, filename;
+      if (format === "pdf") {
+        blob = buildPdf(done.map((p) => ({ ...p, jpeg: p.bytes })), name);
+        filename = `${name}.pdf`;
+      } else if (done.length === 1) {
+        blob = new Blob([done[0].bytes], { type: done[0].type });
+        filename = `${name}.${format}`;
+      } else {
+        const digits = String(done.length).length;
+        blob = buildZip(done.map((p, i) => ({ name: `${name} ${String(i + 1).padStart(digits, "0")}.${format}`, bytes: p.bytes })));
+        filename = `${name}.zip`;
+      }
+      const event = new CustomEvent("scan-export", {
+        bubbles: true, composed: true, cancelable: true, detail: { blob, filename, format, pages: done.length },
+      });
+      if (this.dispatchEvent(event)) download(blob, filename);
+    } catch (e) {
+      console.error("doc-scanner:", e);
+      this.#fail("Export stopped, probably because memory ran out. Choose Small file or export fewer pages.");
+    } finally {
+      this.#busy = false;
+      button.disabled = false;
+      this.#label();
+    }
+  }
+
+  #status(text) { this.$(".empty-status").textContent = text; }
+  #fail(text) {
+    const el = this.$(".error");
+    el.textContent = text;
+    el.hidden = !text;
+    if (text && !this.#pages.length) this.#status(text);
+  }
+}
+
+/* ---------- canvas helpers ---------- */
+
+/** Open an image file upright, no larger than maxSide or 16 megapixels. */
+async function decode(file, maxSide) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const w = img.naturalWidth, h = img.naturalHeight;
+    const k = Math.min(1, maxSide / Math.max(w, h), Math.sqrt(16e6 / (w * h)));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(w * k));
+    canvas.height = Math.max(1, Math.round(h * k));
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+const pixels = (canvas) => canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
+const release = (canvas) => { canvas.width = canvas.height = 0; }; // frees memory early on iOS
+const pause = () => new Promise((r) => setTimeout(r, 20));
+
+function paint(canvas, { data, width, height }) {
+  canvas.width = width;
+  canvas.height = height;
+  canvas.getContext("2d").putImageData(new ImageData(data, width, height), 0, 0);
+  return canvas;
+}
+
+/** Where line a-b crosses line c-d. */
+function meet(a, b, c, d) {
+  const ux = b.x - a.x, uy = b.y - a.y, vx = d.x - c.x, vy = d.y - c.y;
+  const det = ux * vy - uy * vx;
+  if (Math.abs(det) < 1e-6) return null;
+  const t = ((c.x - a.x) * vy - (c.y - a.y) * vx) / det;
+  return { x: a.x + ux * t, y: a.y + uy * t };
+}
+
+function download(blob, filename) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+}
+
+if (globalThis.customElements && !customElements.get("doc-scanner")) customElements.define("doc-scanner", DocScanner);
+</script>
+</head>
+<body>
+<doc-scanner></doc-scanner>
+<footer>Powered by <a href="https://www.pixelcollab.co" target="_blank" rel="noopener">PixelCollab</a></footer>
+</body>
+</html>
